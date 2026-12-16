@@ -5,7 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. Two things make a fault findable: an **F4 capture** and the **problem log**.
+        Thanks for reporting. Issues are public. To send a report to the port's maker only, use **Report a problem** in the port's launcher (from v0.1.2): it adds the logs by itself.
+
+        Two things make a fault findable: an **F4 capture** and the **logs**.
 
         **F4 capture.** While the fault is on screen, press **F4**. The port writes a folder
         `UserData\captures\capture_<date>_<time>\` beside `xmd.exe`. Attach these files from it (drag them into the box below):
@@ -14,7 +16,7 @@ body:
         **Do not attach the `state` folder or `draws.txt`.** `state\memory.bin` is a copy of the running game's memory:
         it holds the game's own data, which must not be posted here. `draws.txt` is too large for GitHub.
 
-        **Problem log.** `UserData\logs\problems.log`. After a crash, also the newest file in `UserData\crashes\`.
+        **Logs.** `UserData\logs\problems.log`, and the newest `xmd_<number>.log` in the `logs` folder beside `xmd.exe`. After a crash, also the newest `.txt` file in `UserData\crashes\`.
 
         Logs can show your Windows user name inside folder paths. Look through them, and replace it if you want it kept private.
 
@@ -81,8 +83,8 @@ body:
   - type: textarea
     id: files
     attributes:
-      label: F4 capture files and problem log
-      description: "Drag in: screenshot.png, info.txt, problems.txt, log_tail.txt, resume.txt, problems.log, and the crash file if there is one. Not the state folder."
+      label: F4 capture files and logs
+      description: "Drag in: screenshot.png, info.txt, problems.txt, log_tail.txt, resume.txt, problems.log, the newest xmd_<number>.log, and the crash file if there is one. Not the state folder."
     validations:
       required: true
   - type: checkboxes

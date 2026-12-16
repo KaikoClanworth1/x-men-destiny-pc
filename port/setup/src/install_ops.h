@@ -12,6 +12,10 @@ namespace setup {
 constexpr const wchar_t* kGameName = L"X-Men Destiny";
 // The setup's own exe, installed next to xmd.exe: it opens as the launcher there (shortcuts, Apps entry).
 constexpr const wchar_t* kLauncherExe = L"X-Men Destiny Launcher.exe";
+// The same exe in an install another launcher owns (--prepare): <install>\Report a problem\Report a problem.exe, which
+// opens on the report form. Such launchers can open a folder for the player but not start our launcher.
+constexpr const wchar_t* kReportFolder = L"Report a problem";
+constexpr const wchar_t* kReportExe = L"Report a problem.exe";
 // GitHub "owner/name" of the port's repository (releases, issues); set by the build (port\setup\CMakeLists.txt,
 // XMD_REPO). Empty: no update check, no links.
 #ifndef XMD_REPO

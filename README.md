@@ -105,8 +105,29 @@ Picture settings are in the game: **Options → Graphics**.
 
 ## Something wrong?
 
+### Report a problem
+
+Open the port's launcher and press **Report a problem**. Pick what is wrong, write what happened, add pictures if you like, and press **Send**. You can send a suggestion the same way. The answers show under **Your reports**.
+
+If you installed through RecompLauncher, use its **Report a problem** button: it opens a folder with a program of the same name in it.
+
+**Nothing is sent until you press Send.** The report goes to the server of this port's maker.
+
+| | |
+|---|---|
+| **Sent** | What you write, your pictures, and the versions of the port and of Windows. |
+| **Sent with a problem, unless you untick the logs** | The port's newest logs and crash reports (text), its settings files, and facts about your PC: processor, memory, graphics card and driver, free space. **Show me the files** opens exactly these before you send. |
+| **Taken out of the logs** | Your Windows user name, the PC's name, e-mail addresses and IPv4 network addresses. Pictures are saved again, without the hidden details a photo can hold. |
+| **Never sent** | Saves, game files, memory dumps and F4 captures. |
+
+Folder names outside your Windows user folder and the name of your sound device stay in the logs. Look through the files first if one of those could name you. Opening **Your reports** asks the server for the answers to what you sent from this PC, and sends nothing else.
+
+### On GitHub
+
+You can also open an [issue](../../issues/new/choose). Issues are public.
+
 1. Press **F4** while the problem is on screen.
-2. Open an [issue](../../issues/new/choose) and attach the files the form asks for, from the new folder in `UserData\captures`.
+2. Attach the files the form asks for, from the new folder in `UserData\captures`.
 
 Please don't attach the `state` folder from a capture: it holds the game's own data.
 

@@ -127,6 +127,11 @@ int Prepare(const Args& args) {
     in.version = sdk.version;
     in.by_launcher = true;
     setup::SaveInstalled(in);
+    // the report form, where the player's launcher can open its folder (recomplauncher.json, "report")
+    const fs::path report = p.install_dir / setup::kReportFolder;
+    fs::create_directories(report, ec);
+    if (!CopyFileW(util::ExePath().c_str(), (report / setup::kReportExe).c_str(), FALSE))
+        util::Log(util::Format("the report program could not be copied (error %lu)", GetLastError()));
     if (const std::string w = prog.GetWarning(); !w.empty())
         Out("note " + w);
     Out("progress 1.000 Ready to play");

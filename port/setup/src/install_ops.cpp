@@ -243,7 +243,7 @@ std::vector<std::string> Uninstall(const Installed& in, bool keep_saves) {
     // What setup built and the game wrote.
     for (const char* p : {"xmd.exe", "xmd.pdb", "rexruntime.dll", "rexgpu-xenos.dll", "rexffmpeg.dll", "rexmspack.dll",
                           "msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-                          kSetupIni, kFilesList, "native_shaders", "logs", "cmdbuf", "crashes"})
+                          kSetupIni, kFilesList, "native_shaders", "logs", "cmdbuf", "crashes", "Report a problem"})
         remove_all(in.dir / p);
     for (const char* p : {"cache", "logs", "crashes"})
         remove_all(in.dir / "UserData" / p);

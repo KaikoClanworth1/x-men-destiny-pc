@@ -17,7 +17,6 @@
     "program": ["XMDSetup.exe"],
     "args": ["--prepare", "--game={input:game}", "--install={install}"],
     "label": "Installing the game data and building the game on your PC (needs Microsoft's free Build Tools for Visual Studio 2026 with Desktop development with C++ and C++ Clang Compiler for Windows)",
-    "timeout": 21600,
     "done": ["{install}/xmd.exe"]
   },
   "start": {
@@ -26,7 +25,8 @@
   "saves": ["{install}/UserData"],
   "folders": {
     "saves": [{ "path": "{install}/UserData" }],
-    "logs": [{ "path": "{install}/UserData/logs" }],
+    "logs": [{ "path": "{install}/logs", "if": "{install}/logs" }, { "path": "{install}/UserData/logs" }],
+    "report": [{ "path": "{install}/Report a problem" }],
     "captures": [{ "path": "{install}/UserData/captures" }],
     "crashes": [{ "path": "{install}/UserData/crashes" }]
   },
@@ -40,6 +40,7 @@
   },
   "actions": [
     { "id": "saves", "label": "Saves and settings", "help": "Your saves, settings, captures and logs.", "open": "saves" },
-    { "id": "captures", "label": "Captures", "help": "Folders made with F4, for problem reports.", "open": "captures" }
+    { "id": "captures", "label": "Captures", "help": "Folders made with F4, for problem reports.", "open": "captures" },
+    { "id": "report", "label": "Report a problem", "help": "Opens a folder: start \"Report a problem\" in it to send a report or a suggestion to the port's maker and see the answers.", "open": "report" }
   ]
 }

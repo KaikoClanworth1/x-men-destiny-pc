@@ -7,7 +7,7 @@ The port has four goals. This page is kept up to date as the work goes on.
 | **1. The game runs** | ✅ Done. Intro movies, title, menus, character selection, cut-scenes and gameplay. |
 | **2. Fully native**: no emulated graphics or sound, no stutter, above 60 fps | 🔧 In progress. |
 | **3. PC settings inside the game's own menus**: graphics, controller, key remapping | 🔧 Started. *Exit* and *Options → Graphics* are in. Remapping works through a settings file; the controller and remapping pages aren't in the menu yet. |
-| **4. An easy installer** | 🔧 Released (latest: v0.1.1). The setup has only been tested on the developer's PC so far. |
+| **4. An easy installer** | 🔧 Released (latest: v0.1.2). The setup has only been tested on the developer's PC so far. |
 
 ## What works
 
@@ -21,6 +21,7 @@ The port has four goals. This page is kept up to date as the work goes on.
 - **Exit** on the main menu, and **Options → Graphics**: fullscreen, resolution, anti-aliasing, VSync, frame-rate limit, shadows, texture quality and texture filtering. Settings are saved.
 - **A mod menu** (F1): cheats, warps to all 93 checkpoints (missions and challenge arenas), 42 cut-scenes, game speed.
 - **F4 captures** and a problem log, for reporting faults.
+- **Report a problem** in the launcher, new in v0.1.2: sends a report or a suggestion to the port's maker and shows the answers. What goes with it is in the [README](../README.md#report-a-problem).
 
 ## What doesn't yet
 
@@ -28,9 +29,11 @@ The port has four goals. This page is kept up to date as the work goes on.
 - **A remap page in the game's menu** is in progress. Until then remapping is done by editing `controls.toml`.
 - **Keyboard and mouse, remapping and the device-matched button prompts were tested with scripted input only.** Real keyboards, mice, PlayStation and Nintendo pads haven't been tried by hand yet.
 - **Button prompts** follow the device only with the native renderer, and the big controller drawing on *Options → Controls* is still the Xbox 360 pad.
+- **No character models on one AMD handheld**: one player reported it with v0.1.1. The cause isn't known. The native renderer has been tested on an NVIDIA card only.
 - **Picture faults** in the native renderer: some shadow artefacts, flicker on some particle effects, objects appearing late.
 - **Sound decoding** still goes through the SDK's emulated XMA decoder (FFmpeg). There is no PC volume setting yet.
 - **The game ran at 30 fps on the console.** A frame-rate limit setting exists; running above 30 is experimental.
 - **Mod menu**: there is no direct suit equip, and only the 42 cut-scenes that play on their own are listed.
+- **Report a problem** was tested against a private copy of the server, plus one test report to the real one. No player has used it yet.
 - The setup recognises one release of the game; other regions' discs are refused as "Wrong version".
 - Languages other than English, 5.1 output and changing the sound device while playing are untested.

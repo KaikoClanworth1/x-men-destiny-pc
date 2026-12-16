@@ -193,6 +193,7 @@ $lic = [ordered]@{
     "ReXGlue SDK (BSD-3-Clause; derived from Xenia)" = (Join-Path $sdkSrc "LICENSE")
     "plume (MIT)"                                    = (Join-Path $root "recomp\plume\LICENSE")
     "Dear ImGui (MIT)"                               = (Join-Path $sdkSrc "thirdparty\imgui\LICENSE.txt")
+    "nlohmann JSON (MIT; XMDSetup.exe)"              = (Join-Path $sdkSrc "thirdparty\inja\third_party\include\nlohmann\LICENSE.MIT")
     "SDL3 (zlib)"                                    = (Join-Path $sdkSrc "thirdparty\sdl3\LICENSE.txt")
     "fmt (MIT)"                                      = (Join-Path $sdkSrc "thirdparty\fmt\LICENSE")
     "spdlog (MIT)"                                   = (Join-Path $sdkSrc "thirdparty\spdlog\LICENSE")

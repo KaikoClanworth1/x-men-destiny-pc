@@ -6,12 +6,15 @@
 // after a few frames and closes it, XMD_SETUP_GAME=<iso or folder> / XMD_SETUP_INSTALL=<folder> / XMD_SETUP_WORK=<folder>
 // fill the first page, XMD_SETUP_AUTO=1 presses "Build the game" when nothing blocks it and "Close" when it is done,
 // XMD_SETUP_AUTO_UNINSTALL=<keep|all> uninstalls at once. XMD_SETUP_SANDBOX: see util.h.
+// XMD_SETUP_PAGE=<report|reports> opens those pages; XMD_SETUP_REPORT=<file.json> fills the report form and presses its
+// buttons (AutoReport below), only ever against the server on this PC that XMD_REPORT_BASE names (report.h).
 #include "wizard.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -28,6 +31,8 @@
 
 #include "builder.h"
 #include "install_ops.h"
+#include "nlohmann/json.hpp"
+#include "report.h"
 #include "toolchain.h"
 #include "updater.h"
 
@@ -211,7 +216,7 @@ std::string Show(const fs::path& p) {
 void OpenInExplorer(const fs::path& p) { ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
 // ----------------------------------------------------------------------------------------------------- the state
-enum class Page { Files, Build, Done, Installed, Uninstalled };
+enum class Page { Files, Build, Done, Installed, Uninstalled, Report, Reports };
 
 struct App {
     Page page = Page::Files;
@@ -260,6 +265,20 @@ struct App {
     std::thread shader_thread;
     std::atomic<bool> adding_shaders{false}, shaders_added{false};
 
+    // Report a problem, Your reports
+    std::unique_ptr<report::Client> reports;
+    Page report_back = Page::Installed; // where Back goes
+    bool report_only = false;           // this exe is the report program (setup::kReportExe)
+    bool suggestion = false, with_logs = true;
+    int problem = -1, happens = -1;
+    char title[801] = "", what[16001] = "", before[16001] = "", contact[801] = "";
+    std::vector<fs::path> pictures;
+    std::string report_error, report_note, build_error;
+    std::string answering; // the report the answer box is open for
+    bool adding = false;   // ... to add to it (else: to answer its question)
+    char answer[16001] = "";
+    std::vector<fs::path> answer_pictures;
+
     bool quit = false;
     bool auto_run = false;
 };
@@ -271,6 +290,8 @@ void JoinAll(App& a) {
     for (std::thread* t : {&a.scan_thread, &a.tools_thread, &a.build_thread, &a.shader_thread})
         if (t->joinable())
             t->join();
+    if (a.reports)
+        a.reports->Wait(); // (a report on its way is sent to the end, and its receipt kept)
 }
 
 void AddSource(App& a, const fs::path& p) {
@@ -479,6 +500,360 @@ u64 SpaceNeeded(App& a, const fs::path& install) {
     if (util::DriveSpace(install).drive == util::DriveSpace(a.build_dir).drive)
         need += builder::kBuildFilesBytes;
     return need;
+}
+
+// ---------------------------------------------------------------------------------- Report a problem, Your reports
+// What the player picks from. "crash" in the first: report.cpp looks for a crash report then.
+const char* const kProblems[] = {"The game crashed", "The game doesn't start", "The picture is wrong", "The game is slow or stutters",
+                                 "Sound is wrong or missing", "Controls or button prompts", "Stuck in a mission, or something doesn't work",
+                                 "Installing or updating failed", "Something else"};
+constexpr int kSetupProblem = 7;
+const char* const kHappens[] = {"Every time", "Often", "Sometimes", "Once"};
+
+report::Context ReportContext(const App& a) {
+    report::Context c;
+    c.install_dir = a.installed.dir;
+    c.version = a.have_installed && !a.installed.version.empty() ? a.installed.version : a.version;
+    c.build_error = a.build_error;
+    return c;
+}
+
+void OpenReport(App& a, const std::string& build_error = {}) {
+    a.report_back = a.page;
+    a.build_error = build_error;
+    a.report_error.clear();
+    a.report_note.clear();
+    if (!build_error.empty())
+        a.suggestion = false, a.problem = kSetupProblem;
+    a.page = Page::Report;
+}
+
+void OpenReports(App& a) {
+    a.page = Page::Reports;
+    a.report_error.clear();
+    a.reports->Ask(); // (once, when the player opens the list)
+}
+
+bool IsPicture(const fs::path& p) {
+    const std::string e = util::Lower(Utf8(p.extension()));
+    return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".webp" || e == ".bmp";
+}
+
+// The pictures of a form: their names, a cross on each, and the button that adds one.
+void Pictures(std::vector<fs::path>& list, int cap) {
+    for (size_t i = 0; i < list.size(); i++) {
+        ImGui::PushID(int(i));
+        if (ImGui::SmallButton("Remove")) {
+            list.erase(list.begin() + std::ptrdiff_t(i));
+            ImGui::PopID();
+            break;
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(Utf8(list[i].filename()).c_str());
+        ImGui::PopID();
+    }
+    if (Button("Add a picture...", false, int(list.size()) < cap))
+        for (auto& p : FileDialog(false, L"A picture of the problem", {{L"Pictures", L"*.png;*.jpg;*.jpeg;*.webp;*.bmp"}}, {}))
+            if (int(list.size()) < cap)
+                list.push_back(p);
+    ImGui::SameLine();
+    TextColored(kDim, Format("up to %d (or drop them on this window)", cap));
+}
+
+void TextBox(const char* id, const char* label, char* buf, size_t size, float height) {
+    ImGui::TextUnformatted(label);
+    ImGui::InputTextMultiline(id, buf, size, ImVec2(ImGui::GetContentRegionAvail().x, height), ImGuiInputTextFlags_WordWrap);
+}
+
+bool Blank(const char* s) {
+    for (; *s; s++)
+        if (u8(*s) > ' ')
+            return false;
+    return true;
+}
+
+// What is missing before Send can be pressed (empty: nothing).
+std::string ReportMissing(const App& a) {
+    if (a.suggestion)
+        return Blank(a.title) ? "Give your idea a title." : Blank(a.what) ? "Describe your idea." : "";
+    return a.problem < 0 ? "Pick what is wrong." : Blank(a.what) ? "Write what happened." : "";
+}
+
+void SendReport(App& a) {
+    report::Form f;
+    f.suggestion = a.suggestion;
+    f.about_setup = a.problem == kSetupProblem;
+    f.logs = a.with_logs;
+    f.problem = a.suggestion ? a.title : kProblems[a.problem];
+    f.happens = a.happens < 0 ? "" : kHappens[a.happens];
+    f.what = a.what;
+    f.before = a.before;
+    f.contact = a.contact;
+    f.pictures = a.pictures;
+    a.report_error.clear();
+    a.reports->Send(f, ReportContext(a));
+}
+
+void SendAnswer(App& a) {
+    a.report_error.clear();
+    if (a.adding)
+        a.reports->Add(a.answering, a.answer, a.answer_pictures);
+    else
+        a.reports->Reply(a.answering, a.answer, a.answer_pictures);
+}
+
+// What the client finished since the last frame.
+void ReportResults(App& a) {
+    using Job = report::Client::Job;
+    Job job{};
+    std::string error;
+    if (!a.reports->Finished(job, error))
+        return;
+    a.report_error = error; // (the text stays in the form: Send again is the Try again button)
+    if (!error.empty())
+        return;
+    if (job == Job::Send) {
+        a.report_note = a.suggestion ? "Thank you! Your suggestion was sent. The answer will show here."
+                                     : "Thank you! Your report was sent. The answer will show here.";
+        a.title[0] = a.what[0] = a.before[0] = 0;
+        a.problem = a.happens = -1;
+        a.pictures.clear();
+        a.build_error.clear();
+        OpenReports(a);
+    } else if (job == Job::Reply || job == Job::Add) {
+        a.report_note = job == Job::Reply ? "Your answer was sent." : "Added to your report.";
+        a.answering.clear();
+        a.answer[0] = 0;
+        a.answer_pictures.clear();
+    }
+}
+
+void PageReport(App& a) {
+    ImGui::PushFont(g_bold, S(26));
+    ImGui::TextUnformatted(a.suggestion ? "Suggest something" : "Report a problem");
+    ImGui::PopFont();
+    TextColored(kDim, "It goes to the maker of this port, KaikoClanworth. Please write in English, without web addresses.");
+    ImGui::Dummy(ImVec2(0, S(4)));
+    if (Button("A problem", !a.suggestion))
+        a.suggestion = false;
+    ImGui::SameLine();
+    if (Button("A suggestion", a.suggestion))
+        a.suggestion = true;
+    if (!a.reports->Receipts().empty()) {
+        ImGui::SameLine();
+        if (Button("Your reports"))
+            OpenReports(a);
+    }
+    ImGui::Dummy(ImVec2(0, S(4)));
+    ImGui::BeginDisabled(a.reports->busy);
+    if (BeginPanel("report")) {
+        if (a.suggestion) {
+            ImGui::TextUnformatted("Your idea in a few words");
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            ImGui::InputText("##title", a.title, sizeof(a.title));
+            TextBox("##what", "Describe it", a.what, sizeof(a.what), S(150));
+        } else {
+            const float half = (ImGui::GetContentRegionAvail().x - S(9)) / 2, second = ImGui::GetCursorPosX() + half + S(9);
+            ImGui::TextUnformatted("What is wrong?");
+            ImGui::SameLine(second);
+            ImGui::TextUnformatted("How often?");
+            ImGui::SetNextItemWidth(half);
+            if (ImGui::BeginCombo("##problem", a.problem < 0 ? "Pick one" : kProblems[a.problem])) {
+                for (int i = 0; i < IM_ARRAYSIZE(kProblems); i++)
+                    if (ImGui::Selectable(kProblems[i], i == a.problem))
+                        a.problem = i;
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine(second);
+            ImGui::SetNextItemWidth(half);
+            if (ImGui::BeginCombo("##happens", a.happens < 0 ? "Pick one (optional)" : kHappens[a.happens])) {
+                for (int i = 0; i < IM_ARRAYSIZE(kHappens); i++)
+                    if (ImGui::Selectable(kHappens[i], i == a.happens))
+                        a.happens = i;
+                ImGui::EndCombo();
+            }
+            TextBox("##what", "What happened?", a.what, sizeof(a.what), S(72));
+            TextBox("##before", "What did you do just before? Which mission? (optional)", a.before, sizeof(a.before), S(40));
+        }
+        ImGui::TextUnformatted("Where can we reach you? (optional, for example a Discord name)");
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::InputText("##contact", a.contact, sizeof(a.contact));
+        ImGui::Dummy(ImVec2(0, S(2)));
+        Pictures(a.pictures, report::kMaxPictures);
+    }
+    EndPanel();
+    if (BeginPanel("sent")) {
+        Heading("WHAT IS SENT");
+        if (a.suggestion) {
+            TextColored(kDim, "What you write here, your pictures, and the versions of the port and of Windows. Nothing else.");
+        } else {
+            ImGui::Checkbox("Send the logs with it (they usually show the cause)", &a.with_logs);
+            TextColored(kDim, a.with_logs ? "What you write here and your pictures, plus the port's newest logs and crash reports, its settings, and "
+                                            "which Windows, processor, memory, graphics card and sound device this PC has. Your Windows name, the PC's name and "
+                                            "e-mail and network addresses are taken out. No saves and no game files."
+                                          : "What you write here, your pictures, and the versions of the port and of Windows.");
+            if (a.with_logs && Button("Show me the files"))
+                OpenInExplorer(report::Preview(ReportContext(a)));
+        }
+        TextColored(kDim, "Nothing is sent until you press Send.");
+    }
+    EndPanel();
+    ImGui::EndDisabled();
+}
+
+void BottomReport(App& a) {
+    const ImVec2 size(S(150), S(42));
+    const bool busy = a.reports->busy;
+    const std::string missing = ReportMissing(a);
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(ImGui::GetContentRegionMax().x - size.x * 2 - S(30));
+    const std::string line = busy ? Format("Sending %d%%", int(a.reports->progress * 100))
+                             : !a.report_error.empty() ? a.report_error
+                             : !missing.empty() ? missing
+                             : a.suggestion || !a.with_logs ? "Sends what you wrote, your pictures and the versions. Nothing was sent yet."
+                                                            : "Sends what you wrote, your pictures, the logs and facts about this PC (listed above). Nothing was sent yet.";
+    ImGui::PushStyleColor(ImGuiCol_Text, busy ? kText : a.report_error.empty() ? kDim : kAmber);
+    ImGui::TextUnformatted(line.empty() ? " " : line.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - size.x * 2 - S(10));
+    if (Button(a.report_only ? "Close" : "Back", false, !busy, size)) {
+        if (a.report_only)
+            a.quit = true;
+        else
+            a.page = a.report_back;
+    }
+    ImGui::SameLine();
+    if (Button(a.report_error.empty() ? "Send" : "Try again", true, !busy && missing.empty(), size))
+        SendReport(a);
+}
+
+void PageReports(App& a) {
+    ImGui::PushFont(g_bold, S(26));
+    ImGui::TextUnformatted("Your reports");
+    ImGui::PopFont();
+    TextColored(kDim, "The reports and suggestions sent from this PC, and what became of them.");
+    if (!a.report_note.empty())
+        TextColored(kGreen, a.report_note);
+    ImGui::Dummy(ImVec2(0, S(6)));
+    const std::vector<report::Receipt> list = a.reports->Receipts();
+    if (list.empty())
+        TextColored(kDim, "Nothing was sent from this PC yet.");
+    for (const report::Receipt& r : list) {
+        if (BeginPanel(r.id.c_str())) {
+            ImGui::PushFont(g_bold, S(16));
+            TextColored(kText, r.problem);
+            ImGui::PopFont();
+            TextColored(kDim, std::string(r.kind == "suggestion" ? "Suggestion" : "Report") + "  \xC2\xB7  sent " + r.sent + "  \xC2\xB7  version " + r.version);
+            const bool good = r.state == "fixed" || r.state == "planned", asks = r.state == "needs_info";
+            TextColored(good ? kGreen : asks ? kAmber : kText, report::StateText(r));
+            if (!r.question.empty() && (asks || r.state == "replied")) // (the owner's words, as plain text)
+                TextColored(asks ? kText : kDim, r.question);
+            if (!r.note.empty())
+                TextColored(kText, r.note);
+            const bool can_answer = (asks || r.state == "replied") && r.replies < report::kMaxReplies;
+            if (a.answering != r.id) {
+                if (can_answer && Button(asks ? "Answer" : "Answer again", asks, !a.reports->busy))
+                    a.answering = r.id, a.adding = false, a.answer[0] = 0, a.answer_pictures.clear(), a.report_note.clear(), a.report_error.clear();
+                if (can_answer && r.editable)
+                    ImGui::SameLine();
+                if (r.editable && Button("Add to it", false, !a.reports->busy))
+                    a.answering = r.id, a.adding = true, a.answer[0] = 0, a.answer_pictures.clear(), a.report_note.clear(), a.report_error.clear();
+            } else {
+                ImGui::BeginDisabled(a.reports->busy);
+                TextBox("##answer", a.adding ? "What do you want to add?" : "Your answer", a.answer, sizeof(a.answer), S(80));
+                Pictures(a.answer_pictures, a.adding ? report::kMaxPictures : report::kMaxReplyPictures);
+                if (Button(a.report_error.empty() ? "Send" : "Try again", true, !Blank(a.answer) || !a.answer_pictures.empty()))
+                    SendAnswer(a);
+                ImGui::SameLine();
+                if (Button("Cancel"))
+                    a.answering.clear();
+                ImGui::EndDisabled();
+            }
+        }
+        EndPanel();
+    }
+}
+
+void BottomReports(App& a) {
+    const ImVec2 size(S(150), S(42));
+    ImGui::PushTextWrapPos(ImGui::GetContentRegionMax().x - size.x * 3 - S(40));
+    ImGui::PushStyleColor(ImGuiCol_Text, a.report_error.empty() ? kDim : kAmber);
+    ImGui::TextUnformatted(a.reports->busy ? "Asking the report server..." : a.report_error.empty() ? " " : a.report_error.c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopTextWrapPos();
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - size.x * 3 - S(20));
+    if (Button("Look again", false, !a.reports->busy, size))
+        OpenReports(a);
+    ImGui::SameLine();
+    if (Button("New report", false, !a.reports->busy, size))
+        a.report_error.clear(), a.report_note.clear(), a.page = Page::Report;
+    ImGui::SameLine();
+    if (Button(a.report_only ? "Close" : "Back", true, !a.reports->busy, size)) {
+        a.report_note.clear();
+        if (a.report_only)
+            a.quit = true;
+        else
+            a.page = a.report_back;
+    }
+}
+
+// Tests: XMD_SETUP_REPORT=<file.json> {"kind": "report"|"suggestion", "problem": <number in kProblems>, "happens": n, "title", "what",
+// "before", "contact", "pictures": [...], "logs": true, "send": true, "list": true, "answer": "text", "add": "text"} goes through
+// the same functions as the buttons. True once there is nothing left to do.
+bool AutoReport(App& a) {
+    static const std::wstring file = util::Env(L"XMD_SETUP_REPORT");
+    static nlohmann::json j;
+    static int step = 0;
+    if (file.empty() || step == 9)
+        return true;
+    if (a.reports->busy)
+        return false;
+    auto text = [&](const char* key, char* buf, size_t size) { strncpy_s(buf, size, j.value(key, std::string()).c_str(), _TRUNCATE); };
+    switch (step) {
+    case 0:
+        j = nlohmann::json::parse(util::ReadText(file), nullptr, false);
+        if (!j.is_object())
+            return step = 9, true;
+        a.suggestion = j.value("kind", std::string()) == "suggestion";
+        a.problem = j.value("problem", -1);
+        a.happens = j.value("happens", -1);
+        a.with_logs = j.value("logs", true);
+        a.build_error = j.value("build_error", std::string());
+        text("title", a.title, sizeof(a.title));
+        text("what", a.what, sizeof(a.what));
+        text("before", a.before, sizeof(a.before));
+        text("contact", a.contact, sizeof(a.contact));
+        for (const auto& p : j.value("pictures", std::vector<std::string>()))
+            a.pictures.push_back(util::Wide(p));
+        step = 1;
+        return false;
+    case 1:
+        if (j.value("send", false) && ReportMissing(a).empty())
+            SendReport(a);
+        step = 2;
+        return false;
+    case 2:
+        if (j.value("list", false))
+            OpenReports(a);
+        step = 3;
+        return false;
+    case 3:
+        for (const report::Receipt& r : a.reports->Receipts())
+            if ((j.contains("answer") && r.state == "needs_info") || (j.contains("add") && r.editable)) {
+                a.answering = r.id;
+                a.adding = j.contains("add");
+                text(a.adding ? "add" : "answer", a.answer, sizeof(a.answer));
+                SendAnswer(a);
+                break;
+            }
+        step = 4;
+        return false;
+    default:
+        step = 9;
+        return true;
+    }
 }
 
 void PageFiles(App& a, float bottom_h) {
@@ -752,7 +1127,10 @@ void BottomBuild(App& a) {
     builder::Progress& pr = a.progress;
     const ImVec2 size(S(150), S(40));
     if (pr.finished && !pr.ok) {
-        ImGui::SameLine(ImGui::GetContentRegionMax().x - size.x * 2 - S(10));
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - size.x * 3 - S(20));
+        if (Button("Report this", false, !pr.cancel, size))
+            OpenReport(a, pr.GetError());
+        ImGui::SameLine();
         if (Button("Back", false, true, size)) {
             if (a.build_thread.joinable())
                 a.build_thread.join();
@@ -982,6 +1360,7 @@ void PageInstalled(App& a) {
         fs::create_directories(a.installed.dir / "UserData", ec);
         OpenInExplorer(a.installed.dir / "UserData");
     });
+    BigButton("Report a problem", "Or send a suggestion, and see the answers to what you sent", false, [&] { OpenReport(a); });
     BigButton("Uninstall", "Remove the game from this PC", false, [&] { a.ask_uninstall = true; });
     if (!a.message.empty()) {
         ImGui::PushTextWrapPos(0);
@@ -1027,9 +1406,16 @@ void PageUninstalled(App& a) {
 }
 
 void Frame(App& a) {
-    for (const fs::path& p : g_dropped)
+    for (const fs::path& p : g_dropped) {
         if (a.page == Page::Files)
             AddSource(a, p);
+        else if (a.page == Page::Report && IsPicture(p) && int(a.pictures.size()) < report::kMaxPictures && !a.reports->busy)
+            a.pictures.push_back(p);
+        else if (a.page == Page::Reports && !a.answering.empty() && IsPicture(p) && !a.reports->busy &&
+                 int(a.answer_pictures.size()) < (a.adding ? report::kMaxPictures : report::kMaxReplyPictures))
+            a.answer_pictures.push_back(p);
+    }
+    ReportResults(a);
     g_dropped.clear();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -1067,6 +1453,11 @@ void Frame(App& a) {
                 x -= S(8);
             }
         }
+        if (a.page == Page::Files || a.page == Page::Done) { // (the installed game's page has a button of its own)
+            ImGui::SetCursorPos(ImVec2(S(215), S(15)));
+            if (ImGui::SmallButton("Report a problem"))
+                OpenReport(a);
+        }
     }
 
     ImGui::SetCursorPos(ImVec2(0, top_h));
@@ -1078,6 +1469,8 @@ void Frame(App& a) {
     case Page::Done: PageDone(a); break;
     case Page::Installed: PageInstalled(a); break;
     case Page::Uninstalled: PageUninstalled(a); break;
+    case Page::Report: PageReport(a); break;
+    case Page::Reports: PageReports(a); break;
     }
     const bool more = ImGui::GetScrollMaxY() > 0 && ImGui::GetScrollY() < ImGui::GetScrollMaxY() - S(4);
     ImGui::EndChild();
@@ -1095,6 +1488,8 @@ void Frame(App& a) {
     ImGui::BeginChild("bottom", ImVec2(vp->Size.x, bottom_h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
     switch (a.page) {
     case Page::Files: BottomFiles(a); break;
+    case Page::Report: BottomReport(a); break;
+    case Page::Reports: BottomReports(a); break;
     case Page::Build:
         TextColored(kDim, "Version " + a.version);
         BottomBuild(a);
@@ -1181,6 +1576,9 @@ int Run(const cli::Args& args) {
     std::optional<setup::Installed> in;
     if (const std::string dir = args.Get("update"); !dir.empty())
         in = setup::LoadInstalled(fs::path(util::Wide(dir)));
+    a.report_only = _wcsicmp(util::ExePath().filename().c_str(), setup::kReportExe) == 0;
+    if (!in && a.report_only)
+        in = setup::LoadInstalled(here.parent_path());
     if (!in && (as_launcher || fs::exists(here / "setup.ini", ec)))
         in = setup::LoadInstalled(here);
     if (!in && !util::Env(L"XMD_SETUP_INSTALL").empty())
@@ -1197,6 +1595,7 @@ int Run(const cli::Args& args) {
     strncpy_s(a.install_dir, Utf8(util::Env(L"XMD_SETUP_INSTALL").empty() ? setup::DefaultInstallDir() : fs::path(util::Env(L"XMD_SETUP_INSTALL"))).c_str(), _TRUNCATE);
     a.auto_run = !util::Env(L"XMD_SETUP_AUTO").empty();
     util::SetLogFile(in ? in->dir / "UserData" / "logs" / "setup.log" : util::LocalDataDir() / "setup.log");
+    a.reports = std::make_unique<report::Client>();
     util::Log("---- XMD Setup " + a.version + (as_launcher ? " (launcher)" : "") + ": " + Utf8(std::wstring(GetCommandLineW())));
 
     if (in) {
@@ -1207,7 +1606,7 @@ int Run(const cli::Args& args) {
             a.ask_uninstall = true;
         if (args.Has("update"))
             StartRepair(a), a.auto_run = true; // the updater's new setup: build at once
-        else if (!a.installed.by_launcher)
+        else if (!a.installed.by_launcher && !a.report_only)
             a.update.Check(a.version);
     } else {
         std::vector<fs::path> first;
@@ -1227,6 +1626,10 @@ int Run(const cli::Args& args) {
     else if (page == L"installed") a.page = Page::Installed;
     else if (page == L"uninstall") a.page = Page::Installed, a.ask_uninstall = true;
     else if (page == L"uninstalled") a.page = Page::Uninstalled;
+    else if (page == L"report") OpenReport(a);
+    else if (page == L"reports") OpenReports(a);
+    if (a.report_only)
+        OpenReport(a);
     if (const std::wstring how = util::Env(L"XMD_SETUP_AUTO_UNINSTALL"); !how.empty() && a.have_installed) {
         a.keep_saves = how != L"all";
         a.left_behind = setup::Uninstall(a.installed, a.keep_saves);
@@ -1314,7 +1717,9 @@ int Run(const cli::Args& args) {
         frames++;
         // a picture for the tests: once the page has settled (scans done, then a few frames), or after a while
         static int settled = 0;
-        settled = (!a.scanning && a.tools_checked) ? settled + 1 : 0;
+        const bool no_tools = a.page != Page::Files && a.page != Page::Build; // (pages that don't wait for the tool check)
+        const bool reported = AutoReport(a) && !a.reports->busy;
+        settled = (!a.scanning && (a.tools_checked || no_tools) && reported) ? settled + 1 : 0;
         if (!shot.empty() && ((frames > 40 && settled > 20) || frames > 3000)) {
             SavePng(shot);
             a.quit = true;
@@ -1326,6 +1731,8 @@ int Run(const cli::Args& args) {
             Sleep(16);
     }
 
+    if (a.reports->busy)
+        ShowWindow(g_hwnd, SW_HIDE); // (closed while a report is on its way: JoinAll waits for it)
     const bool uninstalled = a.page == Page::Uninstalled;
     const fs::path install = a.installed.dir;
     JoinAll(a);
