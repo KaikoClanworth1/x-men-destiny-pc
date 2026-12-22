@@ -255,8 +255,10 @@ namespace {
 
 // Runs the release's shader tool (sdk\shadertools\prepare_shaders.py with the Python packed beside it): finds the
 // game's shaders, converts them, writes the packs into <install>\native_shaders. Shaders the running game saved
-// (SavedShadersDir) are added. Returns why it failed, or nothing.
-std::string RunShaderTool(const Paths& p, int jobs, Progress& prog, const std::vector<wchar_t>& env, float from = 0.0f, float to = 1.0f) {
+// (SavedShadersDir) are added. Returns why it failed, or nothing. `unfinished`: the packs were written, but without
+// some shaders whose compiler ran into its time limit - the caller must not keep this conversion as a whole one.
+std::string RunShaderTool(const Paths& p, int jobs, Progress& prog, const std::vector<wchar_t>& env, bool& unfinished, float from = 0.0f, float to = 1.0f) {
+    unfinished = false;
     std::error_code ec;
     const fs::path tools = p.sdk_dir / "shadertools";
     const fs::path work = p.work_dir / "shaders";
@@ -288,17 +290,41 @@ std::string RunShaderTool(const Paths& p, int jobs, Progress& prog, const std::v
                        L" --jobs=" + std::to_wstring(std::max(1, jobs));
     if (fs::exists(SavedShadersDir(p.install_dir), ec))
         cmd += L" " + Quote(L"--extra=" + SavedShadersDir(p.install_dir).wstring());
-    const int rc = Run(cmd, &tool_env, slog, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel, nullptr, tools);
+    // A PC that stalls for minutes (seen in a test of an update) runs the compilers into their time limits. The tool
+    // is started again then and goes on with the shaders it has not finished: up to three times in all when it ended
+    // with an error it does not explain itself ("error ..." would come again), twice when it only left shaders out.
+    int rc = 0;
+    std::string said, failed; // this try's output (the log file grows with every try), and its "failed ..." line
+    for (int attempt = 1;; attempt++) {
+        const size_t before = util::ReadText(slog).size();
+        rc = Run(cmd, &tool_env, slog, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel, nullptr, tools);
+        const std::string log = util::ReadText(slog);
+        said = "\n" + log.substr(std::min(before, log.size()));
+        failed.clear();
+        if (const size_t at = said.rfind("\nfailed "); at != std::string::npos)
+            failed = said.substr(at + 1, said.find_first_of("\r\n", at + 1) - at - 1);
+        unfinished = rc == 0 && failed.find("timed out") != std::string::npos;
+        if (prog.cancel || (rc == 0 && (!unfinished || attempt >= 2)) ||
+            (rc != 0 && (attempt >= 3 || said.find("\nerror ") != std::string::npos)))
+            break;
+        prog.Log("shaders: " + (rc ? Format("the converter stopped with code %d", rc) : failed) +
+                 Format(" (try %d); starting it again", attempt));
+        for (int wait = 0; wait < 50 && !prog.cancel; wait++)
+            Sleep(200);
+    }
     watching = false;
     watch.join();
     if (prog.cancel)
         return "Cancelled.";
-    if (rc == 0)
+    if (rc == 0) {
+        // how many shaders could not be converted: into setup.log, which comes with a problem report
+        if (!failed.empty())
+            prog.Log("shaders: " + failed);
         return {};
+    }
     std::string why = Format("the converter stopped with code %d", rc);
-    const std::string text = util::ReadText(slog);
-    if (const size_t at = text.rfind("error "); at != std::string::npos)
-        why = text.substr(at + 6, text.find_first_of("\r\n", at) - at - 6);
+    if (const size_t at = said.rfind("\nerror "); at != std::string::npos)
+        why = said.substr(at + 7, said.find_first_of("\r\n", at + 1) - at - 7);
     return why + "; see " + Utf8(slog);
 }
 
@@ -420,7 +446,10 @@ bool AddSavedShaders(const Paths& p, int jobs, Progress& prog, std::string& why)
         const toolchain::Toolchain tc = toolchain::Find(0);
         if (!tc.ok || !toolchain::CaptureEnvironment(tc.vcvars, env))
             env = CurrentEnvironment(); // (no C++ tools any more: everything but Direct3D 11's shaders still converts)
-        why = RunShaderTool(p, jobs, prog, env);
+        bool unfinished = false;
+        why = RunShaderTool(p, jobs, prog, env, unfinished);
+        if (unfinished) // (the next update or repair converts the ones left out)
+            fs::remove(p.work_dir / "shaders.ok", ec);
     }
     prog.Log(why.empty() ? "saved shaders added" : "saved shaders: " + why);
     prog.ok = why.empty();
@@ -564,7 +593,19 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
     const fs::path gen = p.work_dir / "generated" / "default";
     const fs::path config = p.work_dir / "xmd_config.toml", manifest = p.work_dir / "xmd_manifest.toml";
     const std::string config_text = util::ReadText(p.sdk_dir / "codegen" / "xmd_config.toml");
-    const std::string stamp = xex_sha + "\n" + sdk.version + "\n" + std::to_string(std::hash<std::string>{}(config_text)) + "\n";
+    // What decides the translated code: the game's code, the translator (its program, the libraries beside it) and its
+    // settings. Not the release's number: an update that changed none of these translates nothing again.
+    std::string stamp = xex_sha + "\n";
+    {
+        std::vector<fs::path> tools;
+        for (const char* d : {"bin", "codegen"})
+            for (auto& e : fs::directory_iterator(p.sdk_dir / d, ec))
+                if (e.is_regular_file(ec))
+                    tools.push_back(e.path());
+        std::sort(tools.begin(), tools.end());
+        for (const fs::path& f : tools)
+            stamp += util::Sha1(f) + " " + Utf8(f.filename()) + "\n";
+    }
     const fs::path stamp_file = p.work_dir / "translated.ok";
     if (util::ReadText(stamp_file) == stamp && fs::exists(gen / "xmd_pch.h", ec) && fs::exists(gen / "xmd_init.cpp", ec)) {
         note("already translated");
@@ -616,21 +657,69 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
         "-DWIN32_LEAN_AND_MEAN -I" + QF(gen) + " -I" + QF(inc / "rexglue") + " -I" + QF(inc / "simde") + " -I" +
         QF(inc / "simde" / "simde") + " -I" + QF(inc / "fmt") + " -I" + QF(inc / "spdlog");
     const fs::path pch_hxx = obj / "xmd_pch.hxx", pch_cxx = obj / "xmd_pch.hxx.cxx", pch = obj / "xmd_pch.hxx.pch";
-    const u64 sdk_time = util::MTime(p.sdk_dir / "sdk.ini");
-    const fs::path flags_file = obj / "flags.txt";
-    const std::string flags_id = flags + "\n" + tc.clang_version + "\n" + tc.version + "\n";
-    if (util::ReadText(flags_file) != flags_id) { // another compiler or release: everything again
+    // What a compiled part depends on besides its own source, by content and not by date or folder (an update is
+    // unpacked into a new folder with new dates, which says nothing about what changed): the compile settings, the
+    // compilers, and every header - the port's and the translated game's. One of them different: everything again.
+    // A part's own source is compared part by part below.
+    u64 headers_time = 0;
+    auto tree_id = [&](const fs::path& dir, bool only_headers) {
+        std::vector<fs::path> files;
+        for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+            if (it->is_regular_file(ec) && (!only_headers || it->path().extension() == ".h"))
+                files.push_back(it->path());
+        std::sort(files.begin(), files.end());
+        std::string id;
+        for (const fs::path& f : files) {
+            id += util::Sha1(f) + " " + Fwd(fs::relative(f, dir, ec)) + "\n";
+            headers_time = std::max(headers_time, util::MTime(f));
+        }
+        return id;
+    };
+    auto replaced = [](std::string s, const std::string& what, const std::string& with) {
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + with.size()))
+            s.replace(at, what.size(), with);
+        return s;
+    };
+    const std::string build_id = replaced(replaced(flags, Fwd(gen), "<game code>"), Fwd(inc), "<port headers>") + "\nclang " +
+                                 tc.clang_version + "\nC++ tools " + tc.version + "\nWindows SDK " +
+                                 Utf8(toolchain::EnvValue(env, L"WindowsSDKVersion")) + "\n" + tree_id(inc, false) + tree_id(gen, true);
+    const fs::path id_file = obj / "build_id.txt";
+    if (const std::string old_id = util::ReadText(id_file); old_id != build_id) {
+        std::string why = "nothing was compiled here yet";
+        if (!old_id.empty()) {
+            // the first line that differs, either way round
+            std::istringstream a(old_id), b(build_id);
+            std::string la, lb;
+            for (;;) {
+                const bool ha = bool(std::getline(a, la)), hb = bool(std::getline(b, lb));
+                if (!ha && !hb)
+                    break;
+                if (!ha || !hb || la != lb) {
+                    why = "changed: " + (hb ? lb : la).substr(0, 200);
+                    break;
+                }
+            }
+        } else if (fs::exists(obj / "flags.txt", ec)) {
+            why = "compiled by an earlier setup, which did not record what from";
+        }
+        note("compiling every part: " + why);
+        fs::remove(id_file, ec);
         for (auto& e : fs::directory_iterator(obj, ec))
             fs::remove(e.path(), ec);
-        util::WriteText(flags_file, flags_id);
+        util::WriteText(id_file, build_id);
     }
     auto run_clang = [&](const std::string& args, const fs::path& out_log) {
         const fs::path rsp = fs::path(out_log).replace_extension(".rsp");
         util::WriteText(rsp, args);
         return Run(Quote(tc.clang) + L" @" + Quote(rsp), &env, out_log, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel);
     };
-    if (!(fs::exists(pch, ec) && util::MTime(pch) > util::MTime(gen / "xmd_pch.h") && util::MTime(pch) > sdk_time)) {
+    // The shared header is a file of the compiler's own, tied to where its headers are and to their dates: made again
+    // when either changed. The parts do not depend on it, only on what the headers say (build_id above).
+    const fs::path pch_where = obj / "xmd_pch.where";
+    const std::string where = Fwd(gen) + "\n" + Fwd(inc) + "\n";
+    if (!(fs::exists(pch, ec) && util::ReadText(pch_where) == where && util::MTime(pch) > headers_time)) {
         note("compiling the shared header");
+        fs::remove(pch_where, ec);
         util::WriteText(pch_hxx, "#pragma clang system_header\n#ifdef __cplusplus\n#include \"" + Fwd(gen / "xmd_pch.h") + "\"\n#endif\n");
         util::WriteText(pch_cxx, "/* the shared header of the translated code */\n");
         const fs::path l = obj / "xmd_pch.log";
@@ -641,8 +730,8 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
             fs::remove(pch, ec);
             return fail(4, prog.cancel ? "Cancelled." : Format("Compiling failed (code %d); see %s", rc, Utf8(l).c_str()));
         }
+        util::WriteText(pch_where, where);
     }
-    const u64 pch_time = util::MTime(pch);
     prog.total = int(sources.size());
     note(Format("compiling %d parts, %d at a time", int(sources.size()), jobs));
     // largest first, so no long part is left to the end
@@ -657,6 +746,7 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return size[a] > size[b]; });
     std::atomic<size_t> next{0};
     std::atomic<u64> bytes_compiled{0};
+    std::atomic<int> compiled{0};
     std::atomic<bool> broken{false};
     std::string broken_why;
     std::mutex broken_mutex;
@@ -669,10 +759,16 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
             const fs::path& s = sources[i];
             fs::path o = obj / s.filename();
             o += ".obj";
-            if (!(fs::exists(o, ec) && fs::file_size(o, ec) > 0 && util::MTime(o) > util::MTime(s) && util::MTime(o) > pch_time)) {
+            // kept when it was compiled from exactly this source (its checksum, written after a compile that worked)
+            fs::path made_from = o;
+            made_from += ".src";
+            const std::string source_id = util::Sha1(s);
+            std::error_code ec; // (each thread its own)
+            if (!(!source_id.empty() && fs::exists(o, ec) && fs::file_size(o, ec) > 0 && util::ReadText(made_from) == source_id)) {
                 fs::path l = obj / s.filename();
                 l += ".log";
                 fs::remove(l, ec);
+                fs::remove(made_from, ec);
                 const int rc = run_clang(flags + " -Xclang -include-pch -Xclang " + QF(pch) + " -Xclang -include -Xclang " +
                                              QF(pch_hxx) + " -c " + QF(s) + " -o " + QF(o), l);
                 if (rc != 0) {
@@ -686,11 +782,14 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
                 }
                 fs::remove(l, ec);
                 fs::remove(fs::path(l).replace_extension(".rsp"), ec);
+                if (!source_id.empty())
+                    util::WriteText(made_from, source_id);
+                compiled++;
+                note(Format("compiled %s (%d of %d done)", Utf8(s.filename()).c_str(), prog.done + 1, int(sources.size())));
             }
             bytes_compiled += size[i];
-            const int d = ++prog.done;
+            ++prog.done;
             prog.fraction = bytes_all ? float(double(bytes_compiled) / double(bytes_all)) : 1.0f;
-            note(Format("compiled %s (%d/%d)", Utf8(s.filename()).c_str(), d, int(sources.size())));
         }
     };
     {
@@ -700,6 +799,7 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
         for (auto& t : pool)
             t.join();
     }
+    note(Format("%d parts compiled, %d kept (unchanged)", int(compiled), int(prog.done) - int(compiled)));
     if (prog.cancel)
         return fail(4, "Cancelled (finished parts are kept; building again continues).");
     if (broken)
@@ -781,7 +881,23 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
     const fs::path shader_work = p.work_dir / "shaders";
     const fs::path shader_out = p.install_dir / "native_shaders";
     const fs::path shader_stamp = p.work_dir / "shaders.ok";
-    const std::string shader_id = xex_sha + "\n" + sdk.version + "\n";
+    // which converter: the release, and a checksum of every tool the shaders come out of (a package rebuilt under the
+    // same version with a corrected converter converts them again too)
+    std::string converter = sdk.version + "\n";
+    {
+        std::vector<fs::path> files;
+        for (fs::recursive_directory_iterator it(tools, ec), end; !ec && it != end; it.increment(ec)) {
+            if (const fs::path n = it->path().filename(); (it.depth() == 0 && n == "python") || n == "__pycache__")
+                it.disable_recursion_pending();
+            else if (it->is_regular_file())
+                files.push_back(it->path());
+        }
+        ec.clear();
+        std::sort(files.begin(), files.end());
+        for (const fs::path& f : files)
+            converter += util::Sha1(f) + " " + util::Utf8(f.filename()) + "\n";
+    }
+    const std::string shader_id = xex_sha + "\n" + converter;
     auto shaders_failed = [&](const std::string& why) {
         note("shaders: " + why);
         std::lock_guard lk(prog.mutex);
@@ -796,11 +912,13 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
         note("shaders already prepared");
     } else {
         fs::remove(shader_stamp, ec);
-        if (util::ReadText(shader_work / "converted_by.txt") != sdk.version) { // another release's converter: again
+        if (util::ReadText(shader_work / "converted_by.txt") != converter) { // another converter: all of them again
+            note("converting every shader (a new or changed converter)");
             fs::remove_all(shader_work / "shaders_native", ec);
-            util::WriteText(shader_work / "converted_by.txt", sdk.version);
+            util::WriteText(shader_work / "converted_by.txt", converter);
         }
-        std::string why = RunShaderTool(p, jobs, prog, env, 0.0f, 0.86f);
+        bool unfinished = false;
+        std::string why = RunShaderTool(p, jobs, prog, env, unfinished, 0.0f, 0.86f);
         if (why.empty() && !prog.cancel) {
             // The shaders the game compiles itself as it starts (see SavedShadersDir): one short start of the game,
             // silent and off every screen, collects them; then they are converted and packed with the rest.
@@ -816,7 +934,7 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
                 note(Format("the game saved %d shaders (start %d)", saved, attempt));
             }
             if (saved > 0 && !prog.cancel)
-                why = RunShaderTool(p, jobs, prog, env, 0.93f, 1.0f);
+                why = RunShaderTool(p, jobs, prog, env, unfinished, 0.93f, 1.0f);
             else if (saved == 0 && ran)
                 note("none saved: the game had every shader it asked for");
             else if (saved == 0)
@@ -826,6 +944,11 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
             return fail(4, "Cancelled (finished parts are kept; building again continues).");
         if (!why.empty()) {
             shaders_failed(why);
+        } else if (unfinished) { // (no stamp: the next update or repair goes on with the ones left out)
+            note("shaders prepared, but not all: a compiler ran into its time limit");
+            std::lock_guard lk(prog.mutex);
+            prog.warning = "Some shaders could not be converted in time, so parts of the picture may be missing. "
+                           "Update or repair converts the rest.";
         } else {
             util::WriteText(shader_stamp, shader_id);
             note("shaders prepared");

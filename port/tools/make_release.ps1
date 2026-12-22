@@ -273,6 +273,17 @@ $head = @("$name - $($files.Count) files, $([math]::Round($size / 1MB, 1)) MB" +
 if ($Zip) {
     $zipPath = "$out.zip"
     Remove-Item $zipPath -ErrorAction SilentlyContinue
-    Compress-Archive -Path $out -DestinationPath $zipPath -CompressionLevel Optimal
+    # (not Compress-Archive: it writes the entries' names with backslashes, which other unpackers take literally)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::Open($zipPath, 'Create')
+    try {
+        foreach ($f in $files) {
+            $entry = $name + '/' + $f.FullName.Substring($out.Length + 1).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $f.FullName, $entry, 'Optimal')
+        }
+    } finally { $z.Dispose() }
+    $z = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    $names = @($z.Entries | ForEach-Object { $_.FullName }); $z.Dispose()
+    if ($names.Count -ne $files.Count -or ($names | Where-Object { $_.Contains('\') })) { throw "the zip's entries are wrong ($($names.Count) of $($files.Count))" }
     "zip $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB)"
 }

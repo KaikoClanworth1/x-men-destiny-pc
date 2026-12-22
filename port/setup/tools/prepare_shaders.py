@@ -194,7 +194,29 @@ def convert(xsc_dir, out, jobs, targets):
     finally:
         sys.argv = argv
         cs.convert = inner
+    say_failed(os.path.join(out, "report.txt"))
     return True
+
+
+def say_failed(report):
+    """One "failed ..." line (setup puts it into setup.log): how many shaders have no full conversion, for what, the first names."""
+    try:
+        with open(report, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        return
+    kinds, names = {}, []
+    for line in lines:
+        part = line.split(": ", 2)
+        if len(part) < 2:
+            continue
+        names.append(part[0])
+        for kind in part[1].split(", "):
+            kinds[kind] = kinds.get(kind, 0) + 1
+    if names:
+        say("failed %d shaders not fully converted (%s): %s%s" % (
+            len(names), ", ".join("%s: %d" % k for k in sorted(kinds.items())), " ".join(names[:8]),
+            " ..." if len(names) > 8 else ""))
 
 
 # ---- 3. the packs: "SVRPAK1\0", u32 count, then per file u16 name length, name, u32 offset, u32 size; then the

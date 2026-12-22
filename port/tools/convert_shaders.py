@@ -20,7 +20,7 @@ microcode).
   dxil/<hash>.<vs|ps>.textures    the texture fetch slots it samples: SLOT DIMENSION
 spirv/ has the same as .spv / .spvc (Vulkan), dxbc/ as .dxbc / .dxbc4
 (Direct3D 11). XMD_SHADER_TARGETS=dxil,spirv,dxbc chooses which are built
-(default all); shaders whose files are there already are skipped.
+(default all); shaders finished by an earlier run (hlsl/<name>.ok) are skipped.
 XMD_JOBS: how many at once (default 8). Writes out_dir/report.txt.
 The converter is the SvR 2011 port's patched XenosRecomp (..\\recomp\\XenosRecomp):
 its SVR_* names in the HLSL are that patch's.
@@ -240,13 +240,27 @@ TEXTURE_USE_RE = re.compile(r"(\w+)_Texture(2D|3D|Cube)DescriptorIndex")
 DIMENSIONS = {"2D": 0, "3D": 1, "Cube": 2}
 
 
+TIMED_OUT = "timed out"
+
+
+def run_tool(args, timeout, output):
+    """Run a compiler: (exit code, stderr, stdout). One that hangs (a stalled or very busy PC) is tried once more with
+    five times the limit; after that it is this shader's error, not the end of the whole conversion."""
+    for limit in (timeout, timeout * 5):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=limit)
+            return r.returncode, r.stderr, r.stdout
+        except subprocess.TimeoutExpired:
+            if os.path.exists(output):  # (perhaps half written)
+                os.remove(output)
+    return 1, f"error: {os.path.basename(args[0])} {TIMED_OUT} ({timeout} s, then {timeout * 5} s)", ""
+
+
 def compile_dxil(hlsl, dxil, stage, mask):
-    r = subprocess.run([DXC, "-nologo", "-HV", "2021", "-T", f"{stage}_6_0", "-E", "main",
-                        f"-DSVR_SPEC_CONSTANTS={mask}", "-Fo", dxil, hlsl],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode:
-        return next((l for l in (r.stderr + r.stdout).splitlines() if "error" in l),
-                    r.stderr[:300]).strip()
+    code, stderr, stdout = run_tool([DXC, "-nologo", "-HV", "2021", "-T", f"{stage}_6_0", "-E", "main",
+                                     f"-DSVR_SPEC_CONSTANTS={mask}", "-Fo", dxil, hlsl], 120, dxil)
+    if code:
+        return next((l for l in (stderr + stdout).splitlines() if "error" in l), stderr[:300]).strip()
     return None
 
 
@@ -254,13 +268,11 @@ def compile_spirv(hlsl, spv, stage, mask, compact=False):
     flags = ["-fvk-invert-y"] if stage == "vs" else ["-fvk-use-dx-position-w"]
     if compact:
         flags.append("-DSVR_COMPACT_TABLES")
-    r = subprocess.run([DXC, "-nologo", "-HV", "2021", "-T", f"{stage}_6_0", "-E", "main", "-spirv",
-                        "-fvk-use-dx-layout", "-fspv-target-env=vulkan1.1", *flags,
-                        f"-DSVR_SPEC_CONSTANTS={mask}", "-Fo", spv, hlsl],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode:
-        return next((l for l in (r.stderr + r.stdout).splitlines() if "error" in l),
-                    r.stderr[:300]).strip()
+    code, stderr, stdout = run_tool([DXC, "-nologo", "-HV", "2021", "-T", f"{stage}_6_0", "-E", "main", "-spirv",
+                                     "-fvk-use-dx-layout", "-fspv-target-env=vulkan1.1", *flags,
+                                     f"-DSVR_SPEC_CONSTANTS={mask}", "-Fo", spv, hlsl], 120, spv)
+    if code:
+        return next((l for l in (stderr + stdout).splitlines() if "error" in l), stderr[:300]).strip()
     return None
 
 
@@ -368,32 +380,52 @@ def compile_dxbc(hlsl, dxbc, stage, mask, fixed_dir, model="5_0"):
             return err
     with open(fixed, "w", encoding="utf-8") as f:
         f.write(text)
-    r = subprocess.run([FXC, "/nologo", "/T", f"{stage}_{model}", "/E", "main", "/O3", "/DSVR_D3D11",
-                        f"/DSVR_SPEC_CONSTANTS={mask}", "/I", os.path.dirname(os.path.abspath(hlsl)),
-                        "/Fo", dxbc, fixed],
-                       capture_output=True, text=True, timeout=300)
-    if r.returncode:
-        return next((l for l in (r.stderr + r.stdout).splitlines() if "error" in l),
-                    r.stderr[:300]).strip()
+    code, stderr, stdout = run_tool([FXC, "/nologo", "/T", f"{stage}_{model}", "/E", "main", "/O3", "/DSVR_D3D11",
+                                     f"/DSVR_SPEC_CONSTANTS={mask}", "/I", os.path.dirname(os.path.abspath(hlsl)),
+                                     "/Fo", dxbc, fixed], 300, dxbc)
+    if code:
+        return next((l for l in (stderr + stdout).splitlines() if "error" in l), stderr[:300]).strip()
     return None
+
+
+LEFT_OUT = "left out"
+
+
+def unused_sdk_shader(xsc):
+    """True for the Xbox 360 SDK's WMV video decoder shaders (64 of them sit in Default.xex, linked in with the SDK).
+
+    The game never runs them: its movies are CRI .usm files, decoded on the processor. They are not drawing shaders
+    either - they fetch without a vertex format and write their results to memory - so they do not convert
+    ("undeclared identifier 'iPosition0'"), and each one was reported as a failed shader."""
+    with open(xsc, "rb") as f:
+        data = f.read()
+    return b"\\codecs\\wmv\\" in data[:int.from_bytes(data[4:8], "big")]
 
 
 def convert(xsc, out):
     name = output_name(xsc)
+    if unused_sdk_shader(xsc):
+        return name, None, LEFT_OUT
     stage = "ps" if name.endswith(".ps") else "vs"
     main_files = {"dxil": ".dxil", "spirv": ".spv", "dxbc": ".dxbc"}
+    needed = {d for d in TARGETS if d != "dxbc" or FXC}
+    done = os.path.join(out, "hlsl", name + ".ok")  # (written last: the targets this shader is finished for)
     hlsl = os.path.join(out, "hlsl", name + ".hlsl")
     stale = False
     if stage == "vs" and os.path.exists(hlsl):
         # (converted before integer inputs could take floats - XMD_UINT_INPUT: again)
         old = open(hlsl, encoding="utf-8", errors="ignore").read()
         stale = ("in uint4 i" in old and "XMD_UINT_INPUT" not in old) or "precise float4 oPos" not in old
-    if not stale and all(os.path.exists(os.path.join(out, d, name + main_files[d])) and
-                         os.path.exists(os.path.join(out, d, name + ".textures")) for d in TARGETS):
+    finished = set(open(done).read().split()) if os.path.exists(done) else set()
+    if not stale and needed <= finished and all(os.path.exists(os.path.join(out, d, name + main_files[d])) and
+                                                os.path.exists(os.path.join(out, d, name + ".textures"))
+                                                for d in needed):
         return name, None, ""
-    r = subprocess.run([XR, xsc, hlsl, HEADER], capture_output=True, text=True, timeout=60)
-    if r.returncode or not os.path.exists(hlsl) or not os.path.getsize(hlsl):
-        return name, "hlsl", (r.stderr or r.stdout).strip()[:300]
+    if finished:
+        os.remove(done)
+    code, stderr, stdout = run_tool([XR, xsc, hlsl, HEADER], 60, hlsl)
+    if code or not os.path.exists(hlsl) or not os.path.getsize(hlsl):
+        return name, "hlsl" + (" " + TIMED_OUT if TIMED_OUT in stderr else ""), (stderr or stdout).strip()[:300]
     src = open(hlsl, encoding="utf-8", errors="ignore").read()
     # Some of this game's vertex shaders fetch one vertex element twice (two
     # fetch instructions with the same usage): one input, declared once.
@@ -469,38 +501,26 @@ def convert(xsc, out):
             src = head[:at] + f"#define XMD_HOLD_OUTPUTS {hold}\n" + head[at:] + tail
             with open(hlsl, "w", encoding="utf-8") as f:
                 f.write(src)
+    if stage == "vs":
+        # DXC's SPIR-V takes a location for every input or for none, and the converter has none for some elements
+        # (a skinned model's second BLENDWEIGHT): those get the lowest free one.
+        start = src.find("void main(")
+        open_at = src.find("{", start)
+        lines = src[start:open_at].split("\n")
+        found = [INPUT_RE.search(line) for line in lines]
+        used = {int(m.group(1)) for m in found if m and m.group(1)}
+        if used and any(m and not m.group(1) for m in found):
+            for at, m in enumerate(found):
+                if m and not m.group(1):
+                    free = next(n for n in range(32) if n not in used)
+                    used.add(free)
+                    lines[at] = lines[at][:m.start()] + f"[[vk::location({free})]] " + lines[at][m.start():]
+            src = src[:start] + "\n".join(lines) + src[open_at:]
+            with open(hlsl, "w", encoding="utf-8") as f:
+                f.write(src)
     body = src[src.find("void main("):]
-    variants = [0]
-    if stage == "vs" and "tfetchR11G11B10(" in body:
-        variants.append(1)   # packed 11:11:10
-        variants.append(32)  # signed bytes
-        variants.append(64)  # packed 10:11:11
-    if stage == "ps" and "SPEC_CONSTANT_ALPHA_TEST" in body:
-        variants.append(2)
-    for mask in variants:
-        suffix = "" if mask == 0 else f".s{mask}"
-        if "dxil" in TARGETS:
-            err = compile_dxil(hlsl, os.path.join(out, "dxil", f"{name}{suffix}.dxil"), stage, mask)
-            if err:
-                return name, f"dxil s{mask}", err
-        if "spirv" in TARGETS:
-            err = compile_spirv(hlsl, os.path.join(out, "spirv", f"{name}{suffix}.spv"), stage, mask)
-            if err:
-                return name, f"spirv s{mask}", err
-            # (.spvc: small per-draw tables, for GPUs without descriptor indexing)
-            err = compile_spirv(hlsl, os.path.join(out, "spirv", f"{name}{suffix}.spvc"), stage, mask, True)
-            if err:
-                return name, f"spirv compact s{mask}", err
-        if FXC and "dxbc" in TARGETS:
-            err = compile_dxbc(hlsl, os.path.join(out, "dxbc", f"{name}{suffix}.dxbc"), stage, mask,
-                               os.path.join(out, "hlsl_d3d11"))
-            if err:
-                return name, f"dxbc s{mask}", err
-            # (.dxbc4: Shader Model 4.0, for feature level 10_x GPUs)
-            err = compile_dxbc(hlsl, os.path.join(out, "dxbc", f"{name}{suffix}.dxbc4"), stage, mask,
-                               os.path.join(out, "hlsl_d3d11"), "4_0")
-            if err:
-                return name, f"dxbc4 s{mask}", err
+    # The side files first, for every target: a shader that fails for one of them (SPIR-V, Shader Model 4) must not
+    # leave another's without its inputs - Direct3D 12 then drew no skinned model in every installed copy (0.1.1).
     slots = {(name, dim): int(slot) for name, dim, slot in TEXTURE_DEFINE_RE.findall(src)}
     used = sorted({(slots[(name, dim)], DIMENSIONS[dim]) for name, dim in TEXTURE_USE_RE.findall(body)
                    if (name, dim) in slots})
@@ -517,6 +537,44 @@ def convert(xsc, out):
             with open(os.path.join(out, d, name + ".indexed"), "w") as f:
                 for semantic, index in indexed:
                     f.write(f"{semantic} {index}\n")
+    variants = [0]
+    if stage == "vs" and "tfetchR11G11B10(" in body:
+        variants.append(1)   # packed 11:11:10
+        variants.append(32)  # signed bytes
+        variants.append(64)  # packed 10:11:11
+    if stage == "ps" and "SPEC_CONSTANT_ALPHA_TEST" in body:
+        variants.append(2)
+    # Each kind of output by itself: what one compiler can't do must not cost another API its shaders.
+    kinds = []
+    if "dxil" in TARGETS:
+        kinds.append(("dxil", lambda suffix, mask: compile_dxil(
+            hlsl, os.path.join(out, "dxil", f"{name}{suffix}.dxil"), stage, mask)))
+    if "spirv" in TARGETS:
+        kinds.append(("spirv", lambda suffix, mask: compile_spirv(
+            hlsl, os.path.join(out, "spirv", f"{name}{suffix}.spv"), stage, mask)))
+        # (.spvc: small per-draw tables, for GPUs without descriptor indexing)
+        kinds.append(("spirv compact", lambda suffix, mask: compile_spirv(
+            hlsl, os.path.join(out, "spirv", f"{name}{suffix}.spvc"), stage, mask, True)))
+    if FXC and "dxbc" in TARGETS:
+        kinds.append(("dxbc", lambda suffix, mask: compile_dxbc(
+            hlsl, os.path.join(out, "dxbc", f"{name}{suffix}.dxbc"), stage, mask, os.path.join(out, "hlsl_d3d11"))))
+        # (.dxbc4: Shader Model 4.0, for feature level 10_x GPUs)
+        kinds.append(("dxbc4", lambda suffix, mask: compile_dxbc(
+            hlsl, os.path.join(out, "dxbc", f"{name}{suffix}.dxbc4"), stage, mask,
+            os.path.join(out, "hlsl_d3d11"), "4_0")))
+    errors = []
+    for kind, build in kinds:
+        for mask in variants:
+            err = build("" if mask == 0 else f".s{mask}", mask)
+            if err:
+                errors.append((f"{kind} s{mask}" + (" " + TIMED_OUT if TIMED_OUT in err else ""), err))
+                if mask == 0:
+                    break  # (its variants fail the same way)
+    if errors:
+        return name, ", ".join(k for k, _ in errors), " | ".join(e for _, e in errors)
+    # The very last step: this shader is whole, for these targets. A build stopped before it does the shader again.
+    with open(done, "w") as f:
+        f.write(" ".join(sorted(needed)))
     return name, None, ""
 
 
@@ -562,13 +620,17 @@ def main():
                 if err and (not name.startswith("debug_") or name.startswith("debug_solid")):
                     results.append((name, "own " + ext[1:], err))
     failed = [r for r in results if r[1]]
+    left_out = sum(1 for r in results if r[2] == LEFT_OUT)
+    note = f", {left_out} left out (the console's video decoder, which the game does not use)" if left_out else ""
     with open(os.path.join(out, "report.txt"), "w") as rep:
-        rep.write(f"{len(files)} shaders, {len(files) - len(failed)} converted ({', '.join(sorted(TARGETS))})\n")
+        rep.write(f"{len(files)} shaders, {len(files) - len(failed) - left_out} converted "
+                  f"({', '.join(sorted(TARGETS))}){note}\n")
         for name, stage, err in failed:
-            rep.write(f"{name}: {stage}: {err}\n")
+            rep.write(f"{name}: {stage}: {' '.join(err.split())}\n")  # (one line a shader: prepare_shaders.py counts them)
     vs = sum(1 for f in files if f.endswith(".vs.xsc"))
     print(f"{len(files)} shaders ({vs} vertex, {len(files) - vs} pixel): "
-          f"{len(files) - len(failed)} converted ({', '.join(sorted(TARGETS))}), {len(failed)} failed -> {out}")
+          f"{len(files) - len(failed) - left_out} converted ({', '.join(sorted(TARGETS))}), {len(failed)} failed, "
+          f"{left_out} left out -> {out}")
 
 
 if __name__ == "__main__":

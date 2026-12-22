@@ -145,7 +145,7 @@ It imports:
 
 **Install**
 
-1. Download [`io_xmd-0.1.0.zip`](../../releases/download/v0.1.1/io_xmd-0.1.0.zip). Don't unzip it.
+1. Download [`io_xmd-0.1.0.zip`](../../releases/download/v0.1.2/io_xmd-0.1.0.zip). Don't unzip it.
 2. In Blender: *Edit → Preferences → Get Extensions*, the arrow at the top right, *Install from Disk…*, and pick the zip.
 3. Use *File → Import → X-Men: Destiny model / animations / map* and point it at the folder with the game's `*.zzz.gz` files. After installing the port that is the `Game Files` folder.
 

@@ -29,7 +29,7 @@ The port has four goals. This page is kept up to date as the work goes on.
 - **A remap page in the game's menu** is in progress. Until then remapping is done by editing `controls.toml`.
 - **Keyboard and mouse, remapping and the device-matched button prompts were tested with scripted input only.** Real keyboards, mice, PlayStation and Nintendo pads haven't been tried by hand yet.
 - **Button prompts** follow the device only with the native renderer, and the big controller drawing on *Options → Controls* is still the Xbox 360 pad.
-- **No character models on one AMD handheld**: one player reported it with v0.1.1. The cause isn't known. The native renderer has been tested on an NVIDIA card only.
+- **v0.1.0 and v0.1.1 drew no animated characters** with the native renderer in installed copies, on any graphics card: the setup left out part of the converted shaders. The setup in v0.1.2 is corrected; to fix an installed copy, update it. The native renderer has been tested on an NVIDIA card only.
 - **Picture faults** in the native renderer: some shadow artefacts, flicker on some particle effects, objects appearing late.
 - **Sound decoding** still goes through the SDK's emulated XMA decoder (FFmpeg). There is no PC volume setting yet.
 - **The game ran at 30 fps on the console.** A frame-rate limit setting exists; running above 30 is experimental.

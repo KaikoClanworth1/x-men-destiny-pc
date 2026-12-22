@@ -3,6 +3,7 @@
 // not this game, 3 the C++ tools are missing and could not be installed, 4 anything else failed.
 #include "cli.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -87,7 +88,19 @@ int Prepare(const Args& args) {
         }
         Out("note " + tc.problem + " Starting Microsoft's installer.");
         std::string error;
-        if (!toolchain::FixTools(tc, [](const std::string& s) { Out("note " + s); }, error)) {
+        // (a line now and then: a launcher may stop a program that says nothing for an hour, and 6 GB can take that long)
+        std::atomic<bool> fixing{true};
+        std::thread alive([&] {
+            for (int i = 1; fixing; i++) {
+                Sleep(250);
+                if (i % 1200 == 0)
+                    Out("note Microsoft's installer is still working");
+            }
+        });
+        const bool fixed = toolchain::FixTools(tc, [](const std::string& s) { Out("note " + s); }, error);
+        fixing = false;
+        alive.join();
+        if (!fixed) {
             Out("error " + error);
             return 3;
         }
@@ -105,9 +118,11 @@ int Prepare(const Args& args) {
     std::thread worker([&] { code = builder::BuildGame(p, jobs, prog); });
     float last = -1;
     int last_step = -1;
+    ULONGLONG said = GetTickCount64();
     while (!prog.finished) {
         const float f = prog.Overall();
-        if (f - last >= 0.002f || prog.step != last_step) {
+        if (f - last >= 0.002f || prog.step != last_step || GetTickCount64() - said >= 60000) {
+            said = GetTickCount64();
             last = f;
             last_step = prog.step;
             Out(util::Format("progress %.3f %s", f, builder::kStepNames[last_step]));
