@@ -881,9 +881,10 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
     const fs::path shader_work = p.work_dir / "shaders";
     const fs::path shader_out = p.install_dir / "native_shaders";
     const fs::path shader_stamp = p.work_dir / "shaders.ok";
-    // which converter: the release, and a checksum of every tool the shaders come out of (a package rebuilt under the
-    // same version with a corrected converter converts them again too)
-    std::string converter = sdk.version + "\n";
+    // which converter: a checksum of every tool the shaders come out of, and not the release's number - an update
+    // whose shader tools are the same keeps the converted shaders (0.1.2 to 0.1.3 converted all 2361 again for
+    // nothing, 20 minutes)
+    std::string converter;
     {
         std::vector<fs::path> files;
         for (fs::recursive_directory_iterator it(tools, ec), end; !ec && it != end; it.increment(ec)) {
@@ -898,6 +899,16 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
             converter += util::Sha1(f) + " " + util::Utf8(f.filename()) + "\n";
     }
     const std::string shader_id = xex_sha + "\n" + converter;
+    // (up to 0.1.3's first package both records had the release's number as one more line before the checksums: such
+    // a record with the same checksums is the same converter)
+    auto same_but_version = [](const std::string& stored, const std::string& head, const std::string& now) {
+        if (stored == head + now)
+            return true;
+        if (stored.compare(0, head.size(), head) != 0)
+            return false;
+        const size_t eol = stored.find('\n', head.size());
+        return eol != std::string::npos && eol - head.size() <= 16 && stored.compare(eol + 1, std::string::npos, now) == 0;
+    };
     auto shaders_failed = [&](const std::string& why) {
         note("shaders: " + why);
         std::lock_guard lk(prog.mutex);
@@ -908,15 +919,15 @@ int BuildGame(const Paths& p, int jobs, Progress& prog) {
         note("shader preparation skipped");
     } else if (!fs::exists(tools / "prepare_shaders.py", ec) || !fs::exists(tools / "python" / "python.exe", ec)) {
         shaders_failed("this setup has no shader tools");
-    } else if (util::ReadText(shader_stamp) == shader_id && fs::exists(shader_out / "shaders.dxil.pak", ec)) {
+    } else if (same_but_version(util::ReadText(shader_stamp), xex_sha + "\n", converter) && fs::exists(shader_out / "shaders.dxil.pak", ec)) {
         note("shaders already prepared");
     } else {
         fs::remove(shader_stamp, ec);
-        if (util::ReadText(shader_work / "converted_by.txt") != converter) { // another converter: all of them again
+        if (!same_but_version(util::ReadText(shader_work / "converted_by.txt"), "", converter)) { // another converter: all of them again
             note("converting every shader (a new or changed converter)");
             fs::remove_all(shader_work / "shaders_native", ec);
-            util::WriteText(shader_work / "converted_by.txt", converter);
         }
+        util::WriteText(shader_work / "converted_by.txt", converter);
         bool unfinished = false;
         std::string why = RunShaderTool(p, jobs, prog, env, unfinished, 0.0f, 0.86f);
         if (why.empty() && !prog.cancel) {
