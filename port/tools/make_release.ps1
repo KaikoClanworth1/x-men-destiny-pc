@@ -183,9 +183,9 @@ min_msvc_minor=$msvcMinor
 xex_sha1=$sha
 "@ | Set-Content (Join-Path $out "sdk\sdk.ini") -Encoding ascii
 if (Test-Path (Join-Path $root "recomplauncher.json")) {
-    # prepare.version is this release's: RecompLauncher re-runs prepare (rebuilding the game) only when it changes
+    # copied as it is: the launcher runs prepare again for each new release by itself, and its schema allows no
+    # version key there
     $rl = Get-Content (Join-Path $root "recomplauncher.json") -Raw
-    $rl = [regex]::Replace($rl, '("prepare"\s*:\s*\{)(\s*"version"\s*:\s*"[^"]*"\s*,)?', "`$1`n    `"version`": `"$version`",")
     [IO.File]::WriteAllText((Join-Path $out "recomplauncher.json"), $rl, (New-Object Text.UTF8Encoding($false)))
 }
 # licences of what is inside

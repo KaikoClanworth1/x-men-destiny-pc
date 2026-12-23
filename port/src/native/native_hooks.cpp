@@ -17,6 +17,15 @@
 #include <chrono>
 #include <cstdlib>
 
+#include <thread>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+#include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
@@ -25,6 +34,8 @@
 #include "native/native_renderer.h"
 
 namespace nr = xmd::native;
+
+REXCVAR_DECLARE(int32_t, frame_rate_limit);  // (xmd_app.cpp; FrameLimit below)
 
 namespace {
 
@@ -72,6 +83,53 @@ void FpsLog(double inside_seconds) {
   frames = 0;
 }
 
+// The frame rate limit (setting frame_rate_limit, read at every frame: the menu's row applies at once). The game
+// is held back here, before its Present, until the frame's time has come: times are counted on from the last
+// one, so a frame that comes a little late is made up for and the rate is the limit itself. Before, the limit
+// was the rate of the game's display clock (two ticks a frame): a frame that missed its tick by a hair waited
+// for the next one, half a frame more (60 wanted, 40 got). The clock now runs at 1000 Hz whatever the limit.
+void FrameLimit() {
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point next{};
+  static int32_t last_limit = 0;
+  const int32_t limit = REXCVAR_GET(frame_rate_limit);
+  if (limit <= 0) {
+    last_limit = 0;
+    return;
+  }
+  const auto period = std::chrono::nanoseconds(1000000000ll / std::clamp(limit, 15, 500));
+  auto now = Clock::now();
+  // (a new limit, or far behind: from here. Up to 25 ms late is made up for - at 240 a second a busy PC is often
+  // a frame late, and starting anew each time gave 217-229 in a hidden test)
+  if (limit != last_limit || now > next + std::max<std::chrono::nanoseconds>(period, std::chrono::milliseconds(25))) {
+    last_limit = limit;
+    next = now + period;
+    return;
+  }
+#if defined(_WIN32)
+  static const HANDLE timer =
+      CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+  const auto tail = std::chrono::microseconds(300);  // (the last of the wait is spun: the timer wakes a little late)
+  while ((now = Clock::now()) < next) {
+    const auto left = next - now;
+    if (left > tail) {
+#if defined(_WIN32)
+      LARGE_INTEGER due;
+      due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(left - tail).count() / 100;
+      if (timer && SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+        WaitForSingleObject(timer, 100);
+        continue;
+      }
+#endif
+      std::this_thread::sleep_for(left - tail);
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  next += period;
+}
+
 }  // namespace
 
 // D3DDevice_Present / Swap(device, front buffer texture)
@@ -81,6 +139,7 @@ REX_HOOK_RAW(sub_82738208) {
   g_primary.store(ctx.r3.u32, std::memory_order_relaxed);
   nr::SetDevice(ctx.r3.u32);
   const uint32_t front_buffer = ctx.r4.u32;
+  FrameLimit();
   const auto in = std::chrono::steady_clock::now();
   __imp__sub_82738208(ctx, base);
   FpsLog(std::chrono::duration<double>(std::chrono::steady_clock::now() - in).count());

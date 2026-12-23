@@ -141,11 +141,12 @@ void XmdApp::OnPreSetup(rex::RuntimeConfig& config) {
 #endif
   // The frame rate. The game shows a frame every second tick of the console's display clock (30 a second at
   // 60 Hz) and takes its own time from the real clock, so the clock's rate is the frame rate's limit:
-  // frame_rate_limit 0 runs it at 1000 Hz (as fast as the PC draws, up to 500) and shows frames without
-  // waiting for the screen; a number runs it at twice that. An explicit guest_vblank_hz is left alone.
+  // the clock runs at 1000 Hz (as fast as the PC draws, up to 500) and frame_rate_limit holds the frames back
+  // at the game's Present (native_hooks.cpp, FrameLimit); with no limit frames are shown without waiting for
+  // the screen unless vsync is set. An explicit guest_vblank_hz is left alone.
   if (rex::cvar::Query<double>("guest_vblank_hz") <= 0.0) {
     const int32_t limit = REXCVAR_GET(frame_rate_limit);
-    rex::cvar::SetFlagByName("guest_vblank_hz", std::to_string(limit > 0 ? 2 * std::clamp(limit, 15, 500) : 1000));
+    rex::cvar::SetFlagByName("guest_vblank_hz", "1000");  // (refused here: see OnPostLoadXexImage)
     if (limit <= 0 && rex::cvar::GetFlagSource("vsync") == rex::cvar::Source::kDefault) rex::cvar::SetFlagByName("vsync", "false");
     REXLOG_INFO("frame rate: {}", limit > 0 ? fmt::format("limited to {} a second", limit) : std::string("not limited"));
   }
@@ -207,6 +208,19 @@ void XmdApp::AttachNativeRenderer() {
 void XmdApp::OnPostLoadXexImage() {
   xmd::history::Install(runtime()->virtual_membase());  // (history.h: what an F4 capture tells of the last 5 minutes)
   AttachNativeRenderer();
+  // The frame rate limit again (OnPreSetup): guest_vblank_hz belongs to the GPU module, which is loaded after
+  // OnPreSetup - set there it was refused without a word, and the display clock ran at the video mode's 60 Hz
+  // with vsync on (the game held at 30 a second, player report on 0.1.2) and at 1000 Hz with it off (no limit).
+  if (rex::cvar::Query<double>("guest_vblank_hz") <= 0.0) {
+    const int32_t limit = REXCVAR_GET(frame_rate_limit);
+    // The clock runs at 1000 Hz whatever the limit (the game shows a frame every second tick: up to 500 a
+    // second); the limit itself is kept at the game's Present (native_hooks.cpp, FrameLimit).
+    if (rex::cvar::SetFlagByName("guest_vblank_hz", "1000"))
+      REXLOG_INFO("frame rate: the game's display clock runs at 1000 Hz; {}",
+                  limit > 0 ? fmt::format("frames are held to {} a second", limit) : std::string("no limit"));
+    else
+      REXLOG_WARN("frame rate: the game's display clock could not be set (guest_vblank_hz refused)");
+  }
   // (Exit on the main menu, Graphics under Options: pc_menu.h; Exit closes the window as its X button does)
   xmd::pcmenu::Install(
       runtime()->memory()->SystemHeapAlloc(xmd::pcmenu::GuestBlockSize()),

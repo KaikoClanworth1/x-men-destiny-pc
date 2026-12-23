@@ -7,7 +7,7 @@ The port has four goals. This page is kept up to date as the work goes on.
 | **1. The game runs** | ✅ Done. Intro movies, title, menus, character selection, cut-scenes and gameplay. |
 | **2. Fully native**: no emulated graphics or sound, no stutter, above 60 fps | 🔧 In progress. |
 | **3. PC settings inside the game's own menus**: graphics, controller, key remapping | 🔧 Started. *Exit* and *Options → Graphics* are in. Remapping works through a settings file; the controller and remapping pages aren't in the menu yet. |
-| **4. An easy installer** | 🔧 Released (latest: v0.1.2). The setup has only been tested on the developer's PC so far. |
+| **4. An easy installer** | 🔧 Released (latest: v0.1.3). The setup has only been tested on the developer's PC so far. |
 
 ## What works
 
@@ -32,7 +32,7 @@ The port has four goals. This page is kept up to date as the work goes on.
 - **v0.1.0 and v0.1.1 drew no animated characters** with the native renderer in installed copies, on any graphics card: the setup left out part of the converted shaders. The setup in v0.1.2 is corrected; to fix an installed copy, update it. The native renderer has been tested on an NVIDIA card only.
 - **Picture faults** in the native renderer: some shadow artefacts, flicker on some particle effects, objects appearing late.
 - **Sound decoding** still goes through the SDK's emulated XMA decoder (FFmpeg). There is no PC volume setting yet.
-- **The game ran at 30 fps on the console.** A frame-rate limit setting exists; running above 30 is experimental.
+- **The game ran at 30 fps on the console.** Running above 30 is experimental. Since v0.1.3 the frame-rate limit holds its value and changes at once, and VSync no longer holds the game at 30. Limits of 30 and 60 were checked in a level; higher ones only on light screens, on one NVIDIA PC.
 - **Mod menu**: there is no direct suit equip, and only the 42 cut-scenes that play on their own are listed.
 - **Report a problem** was tested against a private copy of the server, plus one test report to the real one. No player has used it yet.
 - The setup recognises one release of the game; other regions' discs are refused as "Wrong version".

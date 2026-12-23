@@ -225,8 +225,7 @@ void SetMovieFlag(PPCContext& ctx, uint8_t* base, uint32_t object, const std::st
 //   native_scene_height     the scene's lines: 0 the window's own, else 720 ... 2160 (read twice a second)
 //   native_aa               supersampling: 0 none, 2-4 times the lines (read twice a second)
 //   vsync                   the presenter's swap chain is made with it: next start
-//   frame_rate_limit        at start it sets guest_vblank_hz (the game shows a frame every second tick); the
-//                           runtime reads guest_vblank_hz at every tick, so setting both applies at once
+//   frame_rate_limit        read at every frame by the limiter at the game's Present (native_hooks.cpp): at once
 //   native_shadows          read twice a second
 //   native_texture_quality  read twice a second (textures are uploaded again)
 //   native_anisotropy       read when a sampler is made, and samplers are kept: next start
@@ -428,10 +427,8 @@ void Apply(const Row& row, const std::string& value) {
     return;
   }
   rex::cvar::SetFlagByName(name, value);
-  if (name == "frame_rate_limit") {
-    const int limit = std::atoi(value.c_str());
-    rex::cvar::SetFlagByName("guest_vblank_hz", std::to_string(limit > 0 ? 2 * std::clamp(limit, 15, 500) : 1000));
-  }
+  // (frame_rate_limit: read at every frame by the limiter at the game's Present - native_hooks.cpp, FrameLimit;
+  // the display clock's rate, guest_vblank_hz, no longer follows it)
   REXLOG_INFO("menus: {} = {}", name, value);
 }
 

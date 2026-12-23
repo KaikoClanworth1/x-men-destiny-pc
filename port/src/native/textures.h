@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <string>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -64,6 +65,8 @@ uint32_t Sampler(const Context& ctx, const uint32_t fetch[6]);
 // resolve registered or forgotten, guest memory written, the quality or the check mode set. Within one frame,
 // while it stays, the same fetch constants get the same answers (the renderer keeps each slot's last one).
 uint64_t Generation();
+// (test aid XMD_TEST_SHOT_ON_TEXT) The file the frame being shown is to be saved to, or empty.
+std::string TestShotDue();
 
 // false: the GPU can't sample BC (DXT) textures (Mali): they are decoded on
 // the CPU to RGBA8 / RG8 / R8 instead (before any texture is uploaded).

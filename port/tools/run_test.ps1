@@ -81,7 +81,7 @@ $env:SDL_WINDOW_ACTIVATE_WHEN_RAISED = "0"
 $second = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
 
 $gargs = @("--log_file=`"$log`"", "--log_level=$LogLevel", "--audio_mute=true", "--fullscreen=false", "--mnk_mode=false",
-           "--vsync=false", "--d3d12_allow_variable_refresh_rate_and_tearing=false",
+           "--vsync=$(if ($env:XMD_TEST_VSYNC) { 'true' } else { 'false' })", "--d3d12_allow_variable_refresh_rate_and_tearing=false",
            "--vulkan_allow_present_mode_immediate=false", "--vulkan_allow_present_mode_mailbox=false") + $Extra
 # (SDL lists the primary screen first, so with two screens the other one is 2)
 if ($second) { $gargs += "--monitor=2" }

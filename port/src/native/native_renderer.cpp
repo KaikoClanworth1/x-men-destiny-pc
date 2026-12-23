@@ -6748,6 +6748,8 @@ void DoPresent(uint32_t front_buffer) {
       requested_file.assign(name, got);
       while (!requested_file.empty() && std::isspace(uint8_t(requested_file.back()))) requested_file.pop_back();
     }
+  // (test aid XMD_TEST_SHOT_ON_TEXT: a picture a few frames after the glyph texture was written)
+  if (!test_shot && requested_file.empty() && !r->hidden_frame) requested_file = textures::TestShotDue();
   std::shared_ptr<plume::RenderBuffer> shot;
   const uint32_t shot_row = (g_out_w + 63) & ~63u;  // (256-byte rows)
   std::string shot_file = requested_file.empty() ? frame_shot : requested_file;

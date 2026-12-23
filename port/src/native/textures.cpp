@@ -197,6 +197,9 @@ struct Entry {
   bool armed = false;
   uint64_t seen_faults = 0;   // g_faults when it was last looked at
   uint32_t false_alarms = 0;  // writes to its pages that left its data the same (a page shared with other data)
+  // (test aids, see g_test_no_watch_again) the watch only notes the write / the frame a write was first seen at a use
+  bool observe = false;
+  uint64_t dirty_frame = 0;
 };
 
 rex::memory::Memory* g_memory = nullptr;
@@ -358,6 +361,18 @@ const bool g_no_cache = std::getenv("XMD_NATIVE_NOCACHE") != nullptr;  // (debug
 bool g_check_every_use = false;  // (SetCheckEveryUse: a Threads bake draw)
 // (test aid: Threads bake draws never re-check their textures - a missed check, as a slow PC got it)
 const bool g_test_bake_stale = std::getenv("XMD_TEST_BAKE_STALE") != nullptr;
+// Test aids for "menu text fills in late" (tools\late_text_test.ps1):
+// XMD_TEST_NO_WATCH_AGAIN=1 - a much-changed texture is not watched again, as before 0.1.3: its writes wait for the
+//   next timed check. The watch still runs for it, but only notes the frame the write was first drawn with, so
+//   the log (XMD_LOG_TEXTURE_CHANGES=1) can say how many frames late each change was shown.
+// XMD_TEST_SHOT_ON_TEXT=<prefix> - a picture (<prefix>_<n>.ppm) a few frames (XMD_TEST_SHOT_ON_TEXT_DELAY, 2) after
+//   such a texture was first drawn with new writes in it: the frame where the late text shows.
+const bool g_test_no_watch_again = std::getenv("XMD_TEST_NO_WATCH_AGAIN") != nullptr;
+const char* const g_test_shot_on_text = std::getenv("XMD_TEST_SHOT_ON_TEXT");
+const int g_test_shot_delay = std::getenv("XMD_TEST_SHOT_ON_TEXT_DELAY")
+                                  ? std::atoi(std::getenv("XMD_TEST_SHOT_ON_TEXT_DELAY")) : 2;
+int g_test_shot_in = -1;
+uint32_t g_test_shots = 0;
 
 // 16 slices of 256 bytes spread over the resolve's guest span.
 uint64_t ResolvedFingerprint(uint32_t base_address, uint32_t bytes) {
@@ -1449,6 +1464,7 @@ struct Changing {
 };
 std::vector<Changing> g_changing;
 constexpr uint32_t kChangingAfter = 8;  // changes: a texture rewritten a few times isn't one of these
+constexpr uint32_t kWatchAgainInterval = 8;  // (frames between checks: unchanged for about that long)
 constexpr size_t kChangingMax = 16;
 constexpr uint64_t kChangingForget = 60;  // frames with no change or no draw
 
@@ -1525,10 +1541,21 @@ uint32_t Texture(const Context& ctx, const uint32_t fetch_dwords[6], uint32_t di
   if (e.armed && g_faults.load(std::memory_order_acquire) != e.seen_faults) {
     e.seen_faults = g_faults.load(std::memory_order_acquire);
     if (Dirty(e)) {
-      e.written = true;
       e.armed = false;
-      watch_hit = true;
-      ++g_stats.watch_hits;
+      if (!e.dirty_frame) {
+        e.dirty_frame = ctx.frame;
+        if (g_test_shot_on_text && g_test_shot_in < 0 && g_test_shots < 60 && e.dynamic &&
+            e.changes >= kChangingAfter) {
+          g_test_shot_in = g_test_shot_delay;
+          REXLOG_INFO("native renderer: text picture {} asked for (texture {:08X} written, frame {})", g_test_shots,
+                      e.base_address, ctx.frame);
+        }
+      }
+      if (!e.observe) {
+        e.written = true;
+        watch_hit = true;
+        ++g_stats.watch_hits;
+      }
     }
   }
   if (!e.resource) {
@@ -1557,8 +1584,18 @@ uint32_t Texture(const Context& ctx, const uint32_t fetch_dwords[6], uint32_t di
     e.checked_frame = ctx.frame;
     e.written = false;
     // (watched again before its data is read - not a video's: its every frame would be a fault per page)
-    if (!e.armed && !(e.dynamic && e.changes >= kChangingAfter)) Arm(e);
+    // A much-changed texture that has now stood still for a while (its check interval has grown) is watched
+    // again: this game's glyph atlas passes kChangingAfter in the first menus, and without a watch its new
+    // letters waited for the next check, up to kRecheckFrames - 4 s at 30 frames a second (player report on
+    // 0.1.2: "text only partially loads in menus for a couple seconds").
+    const bool much_changed = e.dynamic && e.changes >= kChangingAfter;
+    if (!e.armed && !(much_changed && e.interval < kWatchAgainInterval)) {
+      Arm(e);
+      e.observe = much_changed && g_test_no_watch_again;
+    }
     const bool changed = GuestHash(e) != e.hash;
+    const uint64_t dirty_frame = e.dirty_frame;
+    e.dirty_frame = 0;
     if (watch_hit) e.false_alarms = changed ? 0 : e.false_alarms + 1;
     if (g_check_every_use) {
       static uint32_t logged = 0;
@@ -1571,7 +1608,10 @@ uint32_t Texture(const Context& ctx, const uint32_t fetch_dwords[6], uint32_t di
     if (changed) {
       static const bool log_changes = std::getenv("XMD_LOG_TEXTURE_CHANGES") != nullptr;  // (debug)
       if (log_changes) {
-        REXLOG_INFO("native renderer: texture {:08X} changed (frame {})", e.base_address, ctx.frame);
+        REXLOG_INFO("native renderer: texture {:08X} changed (frame {}; {} changes before; found by {}; shown {} "
+                    "frames late)",
+                    e.base_address, ctx.frame, e.changes, watch_hit ? "the write watch" : "a timed check",
+                    dirty_frame ? int64_t(ctx.frame - dirty_frame) : int64_t(-1));
       }
       if (!e.dynamic) {
         static uint32_t logged = 0;
@@ -1664,6 +1704,12 @@ void UploadChanging(const Context& ctx) {
     c.last_change = ctx.frame;
     Upload(ctx, fetch, c.dimension, e);
   }
+}
+
+std::string TestShotDue() {
+  if (!g_test_shot_on_text || g_test_shot_in < 0) return {};
+  if (g_test_shot_in-- > 0) return {};
+  return std::string(g_test_shot_on_text) + "_" + std::to_string(g_test_shots++) + ".ppm";
 }
 
 uint64_t Generation() { return g_generation.load(std::memory_order_relaxed); }
